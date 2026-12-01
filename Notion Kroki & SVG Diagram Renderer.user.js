@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Notion Kroki & SVG Diagram Renderer
+// @name         Notion Kroki & SVG Renderer (Auto-Detect)
 // @namespace    https://kroki.io/
-// @version      1.0.0
-// @description  Renders Mermaid, Graphviz, D2, PlantUML, and raw SVG code blocks inside Notion using Kroki POST API
+// @version      2.0.0
+// @description  Auto-detects Mermaid, Graphviz, D2, PlantUML, and SVG blocks in Notion and renders via Kroki POST
 // @match        https://www.notion.so/*
 // @match        https://notion.so/*
 // @grant        GM_xmlhttpRequest
@@ -12,153 +12,114 @@
 (function () {
     'use strict';
 
-    const KROKI_LANG_MAP = {
-        mermaid: 'mermaid',
-        graphviz: 'graphviz',
-        dot: 'graphviz',
-        plantuml: 'plantuml',
-        d2: 'd2',
-        pikchr: 'pikchr',
-        svgbob: 'svgbob'
+    const KNOWN_LANGS = ['mermaid', 'graphviz', 'dot', 'plantuml', 'd2', 'pikchr', 'svgbob'];
+
+    const detectDiagram = (block) => {
+        // Grab code text regardless of whether Notion uses <code> or contenteditable
+        const codeNode =
+            block.querySelector('code') ||
+            block.querySelector('[data-content-editable-leaf="true"]') ||
+            block.querySelector('.notranslate');
+
+        if (!codeNode) return null;
+        const code = (codeNode.innerText || codeNode.textContent || '').trim();
+        if (!code) return null;
+
+        // 1. Auto-detect raw SVG by content
+        if (/^<svg[\s>]/i.test(code) && /<\/svg>\s*$/i.test(code)) {
+            return { kind: 'svg', code };
+        }
+
+        // 2. Auto-detect Mermaid by first line
+        if (/^(graph|flowchart|sequenceDiagram|classDiagram|stateDiagram|erDiagram|gantt|pie|mindmap)\b/m.test(code)) {
+            return { kind: 'mermaid', code };
+        }
+
+        // 3. Auto-detect PlantUML
+        if (/^@startuml\b/m.test(code)) {
+            return { kind: 'plantuml', code };
+        }
+
+        // 4. Fallback: scan all buttons/labels inside the block for a Kroki language
+        const labels = Array.from(block.querySelectorAll('[role="button"], button, span'))
+            .map((el) => (el.innerText || '').trim().toLowerCase());
+
+        for (const lang of KNOWN_LANGS) {
+            if (labels.includes(lang)) {
+                return { kind: lang === 'dot' ? 'graphviz' : lang, code };
+            }
+        }
+
+        return null;
     };
 
-    const hashCode = (str) => {
+    const hashStr = (s) => {
         let h = 0;
-        for (let i = 0; i < str.length; i++) {
-            h = ((h << 5) - h + str.charCodeAt(i)) | 0;
-        }
+        for (let i = 0; i < s.length; i++) h = ((h << 5) - h + s.charCodeAt(i)) | 0;
         return String(h);
     };
 
-    const getBlockInfo = (block) => {
-        const langEl =
-            block.querySelector('[role="button"]') ||
-            block.querySelector('.notion-code-block > div:first-child');
-        const codeEl =
-            block.querySelector('code') ||
-            block.querySelector('[data-content-editable-leaf="true"]');
-
-        if (!codeEl) return null;
-
-        const rawLang = (langEl ? langEl.innerText : '').trim().toLowerCase().split(/\s+/)[0];
-        const code = (codeEl.innerText || '').trim();
-        if (!code) return null;
-
-        // Detect raw SVG even if Notion labeled it XML/HTML/Plain Text
-        const isRawSvg = rawLang === 'svg' || (code.startsWith('<svg') && code.endsWith('</svg>'));
-        const krokiType = KROKI_LANG_MAP[rawLang];
-
-        if (!isRawSvg && !krokiType) return null;
-        return { isRawSvg, krokiType, code };
-    };
-
-    const svgToDataUri = (svgText) => {
-        const encoded = btoa(unescape(encodeURIComponent(svgText)));
-        return `data:image/svg+xml;base64,${encoded}`;
-    };
-
-    const fetchKrokiSvg = (type, source) =>
+    const fetchKroki = (kind, source) =>
         new Promise((resolve, reject) => {
             GM_xmlhttpRequest({
                 method: 'POST',
-                url: `https://kroki.io/${type}/svg`,
-                headers: {
-                    'Content-Type': 'text/plain; charset=utf-8',
-                    'Accept': 'image/svg+xml'
-                },
+                url: `https://kroki.io/${kind}/svg`,
+                headers: { 'Content-Type': 'text/plain; charset=utf-8' },
                 data: source,
-                onload: (res) => {
-                    if (res.status >= 200 && res.status < 300 && res.responseText.includes('<svg')) {
-                        resolve(res.responseText);
+                onload: (r) => {
+                    if (r.status >= 200 && r.status < 300 && r.responseText.includes('<svg')) {
+                        resolve(r.responseText);
                     } else {
-                        reject(new Error(`Kroki HTTP ${res.status}: ${res.responseText}`));
+                        reject(new Error(`HTTP ${r.status}: ${r.responseText.slice(0, 200)}`));
                     }
                 },
-                onerror: (err) => reject(err)
+                onerror: (e) => reject(new Error(e?.error || 'Network error calling kroki.io'))
             });
         });
 
     const renderBlock = async (block) => {
-        const info = getBlockInfo(block);
-        if (!info) return;
+        const detected = detectDiagram(block);
+        if (!detected) return;
 
-        const sig = hashCode((info.isRawSvg ? 'svg' : info.krokiType) + '::' + info.code);
+        const sig = hashStr(detected.kind + '::' + detected.code);
         if (block.dataset.krokiSig === sig) return;
         block.dataset.krokiSig = sig;
 
-        // Clean up any previous preview container
-        let preview = block.querySelector(':scope > .kroki-notion-preview');
-        if (!preview) {
-            preview = document.createElement('div');
-            preview.className = 'kroki-notion-preview';
-            preview.style.cssText = [
-                'margin-top: 8px',
-                'padding: 12px',
-                'background: #FFFFFF',
-                'border: 1px solid #E2E8F0',
-                'border-radius: 10px',
-                'text-align: center',
-                'overflow-x: auto'
-            ].join(';');
-            block.appendChild(preview);
+        let box = block.querySelector(':scope > .kroki-render-box');
+        if (!box) {
+            box = document.createElement('div');
+            box.className = 'kroki-render-box';
+            box.style.cssText =
+                'margin-top:8px;padding:12px;background:#fff;border:1px solid #cbd5e1;border-radius:10px;overflow-x:auto;text-align:center;';
+            block.appendChild(box);
         }
 
-        // Toggle button to collapse/expand raw code
-        let toggleBtn = block.querySelector(':scope > .kroki-toggle-btn');
-        const codeContainer = block.querySelector(':scope > div:first-child');
-        if (!toggleBtn) {
-            toggleBtn = document.createElement('button');
-            toggleBtn.className = 'kroki-toggle-btn';
-            toggleBtn.textContent = 'Hide Code';
-            toggleBtn.style.cssText = [
-                'margin-top: 6px',
-                'padding: 3px 10px',
-                'font-size: 11px',
-                'border-radius: 6px',
-                'border: 1px solid #CBD5E1',
-                'background: #F8FAFC',
-                'color: #334155',
-                'cursor: pointer'
-            ].join(';');
-            toggleBtn.addEventListener('click', (e) => {
-                e.stopPropagation();
-                if (!codeContainer) return;
-                const hidden = codeContainer.style.display === 'none';
-                codeContainer.style.display = hidden ? '' : 'none';
-                toggleBtn.textContent = hidden ? 'Hide Code' : 'Show Code';
-            });
-            block.insertBefore(toggleBtn, preview);
-        }
-
-        preview.innerHTML = '<span style="font-size:12px;color:#64748B;">Rendering diagram via Kroki...</span>';
+        box.innerHTML = `<span style="font-size:12px;color:#64748b;">Rendering ${detected.kind} via Kroki...</span>`;
 
         try {
-            const svgText = info.isRawSvg
-                ? info.code
-                : await fetchKrokiSvg(info.krokiType, info.code);
+            const svgText =
+                detected.kind === 'svg'
+                    ? detected.code
+                    : await fetchKroki(detected.kind, detected.code);
 
+            const blobUrl = URL.createObjectURL(new Blob([svgText], { type: 'image/svg+xml' }));
             const img = document.createElement('img');
-            img.src = svgToDataUri(svgText);
-            img.alt = 'Kroki rendered diagram';
-            img.style.cssText = 'max-width: 100%; height: auto; display: block; margin: 0 auto;';
-
-            preview.innerHTML = '';
-            preview.appendChild(img);
+            img.src = blobUrl;
+            img.style.cssText = 'max-width:100%;height:auto;display:block;margin:0 auto;';
+            box.innerHTML = '';
+            box.appendChild(img);
         } catch (err) {
-            preview.innerHTML = `<div style="color:#E11D48;font-size:12px;text-align:left;white-space:pre-wrap;">Kroki render error: ${err.message}</div>`;
+            box.innerHTML = `<pre style="color:#e11d48;font-size:12px;text-align:left;white-space:pre-wrap;margin:0;">Kroki error: ${err.message}</pre>`;
         }
     };
 
-    const scanBlocks = () => {
-        document.querySelectorAll('.notion-code-block').forEach(renderBlock);
-    };
+    const run = () => document.querySelectorAll('.notion-code-block').forEach(renderBlock);
 
-    let timer = null;
-    const observer = new MutationObserver(() => {
-        clearTimeout(timer);
-        timer = setTimeout(scanBlocks, 500);
-    });
+    let t = null;
+    new MutationObserver(() => {
+        clearTimeout(t);
+        t = setTimeout(run, 600);
+    }).observe(document.body, { childList: true, subtree: true });
 
-    observer.observe(document.body, { childList: true, subtree: true });
-    setTimeout(scanBlocks, 1200);
+    setTimeout(run, 1500);
 })();
